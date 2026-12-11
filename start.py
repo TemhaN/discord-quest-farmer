@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""
+Cross-platform Discord Quests Orbs Farmer.
+Works on Linux and Windows. Launches fake game processes to complete
+Discord PLAY_ON_DESKTOP quests (Orbs, decorations, profile effects).
+
+Features
+--------
+* Auto-discovers enrolled PLAY_ON_DESKTOP quests from Discord's API.
+* Maps each quest to its win32 executable name from discord.com/applications/detectable.
+* Creates a fake process (Linux: copy /usr/bin/sleep, Windows: copy pythonw.exe) under the game's exe name.
+* Launches it for the quest's target time (+ 2 min buffer) + already-completed progress.
+* Shows progress bars, deadlines, enrollment status in colourful terminal output.
+* --list shows quests without starting.
+* --all runs all quests back-to-back.
+* Ctrl+C stops the current timer early.
+
+Usage
+-----
+    python3 start.py                # interactive: pick a quest or run all
+    python3 start.py --list         # only show the list
+    python3 start.py --all          # run every quest one after another
+
+    # Windows example (same script, same file):
+    py start.py
+
+Author: TemhaN
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Включаем ANSI-цвета в Windows 10+ терминале
+if os.name == "nt":
+    os.system("")
+
+API = "https://discord.com/api/v9"
+UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+QUESTS_DIR = Path.home() / "Games" / "Fake_Quests"
+SLEEP_BIN = shutil.which("sleep") or "/usr/bin/sleep"  # Linux: путь к sleep
+
+# ---------------------------------------------------------------- токен ---
+
+TOKEN_RE = re.compile(rb"([MNO][A-Za-z0-9_\-]{23,}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,})")
+
+
+def find_token() -> str | None:
+    """Ищет токен Discord в локальном хранилище клиента (Linux / Vesktop / Equicord)."""
+    candidates = [
+        Path.home() / ".config/discord/Local Storage/leveldb",
+        Path.home() / ".config/vesktop/Local Storage/leveldb",
+        Path.home() / ".config/Equicord/Local Storage/leveldb",
+    ]
+    if os.name == "nt":  # Windows fallback
+        appdata = os.environ.get("APPDATA")
+        localappdata = os.environ.get("LOCALAPPDATA")
+        if appdata:
+            candidates.insert(0, Path(appdata) / "discord/Local Storage/leveldb")
+        if localappdata:
+            candidates.insert(0, Path(localappdata) / "discord/Local Storage/leveldb")
+    found: list[str] = []
+    for db in candidates:
+        if not db.is_dir():
+            continue
+        for f in sorted(db.iterdir()):
+            if f.suffix not in (".log", ".ldb"):
+                continue
+            try:
+                data = f.read_bytes()
+            except OSError:
+                continue
+            for m in TOKEN_RE.finditer(data):
+                found.append(m.group(1).decode("ascii", "ignore"))
+    # 70-значный токен — официальный клиент; 216-значный — мусор кэша
+    for t in found:
+        if len(t) == 70:
+            return t
+    if found:
+        return max(found, key=len)
+    return None
+
+
+def discord_token() -> str:
+    tok = os.environ.get("DISCORD_TOKEN", "").strip()
+    if tok:
+        return tok
+    tok = find_token()
+    if tok:
+        return tok
+    raise SystemExit(
+        "Не удалось найти токен Discord. Убедись, что официальный клиент Discord запущен "
+        "(или Vesktop/Equicord). Токен извлекается из локального хранилища, никуда не отправляется.\n"
+        "Также можно задать переменную окружения DISCORD_TOKEN=... вручную."
+    )
+
+# ------------------------------------------------------------------- API ---
+
+class DiscordAPI:
+    def __init__(self, token: str):
+        self.token = token
+
+    def _headers(self, auth: bool = True) -> dict:
+        h = {"User-Agent": UA, "Accept": "application/json"}
+        if auth:
+            h["Authorization"] = self.token
+        return h
+
+    def get(self, path: str, auth: bool = True) -> tuple[int, dict | str | None]:
+        url = path if path.startswith("http") else f"{API}{path}"
+        req = urllib.request.Request(url, headers=self._headers(auth))
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read().decode("utf-8", "replace")
+                return r.status, json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            try:
+                return e.code, json.loads(body)
+            except ValueError:
+                return e.code, body[:400]
+        except Exception as e:
+            return None, repr(e)
+
+    def post(self, path: str, body: dict | None = None) -> tuple[int, dict | str | None]:
+        url = f"{API}{path}"
+        data = json.dumps(body or {}).encode()
+        h = self._headers()
+        h["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=h, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read().decode("utf-8", "replace")
+                return r.status, json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            body_raw = e.read().decode("utf-8", "replace")
+            try:
+                return e.code, json.loads(body_raw)
+            except ValueError:
+                return e.code, body_raw[:400]
+        except Exception as e:
+            return None, repr(e)
+
+
+# --------------------------------------------------------------- квесты ---
+
+def _parse_dt(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def quest_tasks(cfg: dict) -> dict:
+    tc = cfg.get("task_config_v2") or cfg.get("taskConfigV2") or cfg.get("task_config") or cfg.get("taskConfig") or {}
+    return tc.get("tasks") or {}
+
+
+def quest_rewards(cfg: dict) -> list[str]:
+    rc = cfg.get("rewards_config") or cfg.get("rewardsConfig") or {}
+    out = []
+    for r in rc.get("rewards") or []:
+        name = (r.get("messages") or {}).get("name") or ""
+        if name:
+            out.append(name)
+        elif r.get("orb_quantity"):
+            out.append(f"{r['orb_quantity']} Orbs")
+    return out
+
+
+def has_orbs_reward(cfg: dict) -> bool:
+    rc = cfg.get("rewards_config") or cfg.get("rewardsConfig") or {}
+    if rc.get("rewards"):
+        for r in rc["rewards"]:
+            if r.get("orb_quantity") or r.get("premium_orb_quantity"):
+                return True
+            name = ((r.get("messages") or {}).get("name") or "").lower()
+            if "orb" in name:
+                return True
+    return any("orb" in n.lower() for n in quest_rewards(cfg))
+
+
+def load_quests(api: DiscordAPI) -> list[dict]:
+    st, body = api.get("/quests/@me")
+    if st != 200 or not isinstance(body, dict) or "quests" not in body:
+        raise SystemExit("Не удалось получить список квестов. Проверь, что Discord открыт и ты залогинен.")
+
+    now = datetime.now(timezone.utc)
+    result = []
+    for q in body.get("quests") or []:
+        cfg = q.get("config") or {}
+        us = q.get("userStatus") or q.get("user_status") or {}
+        expires = _parse_dt(cfg.get("expires_at") or cfg.get("expiresAt"))
+        if expires and expires < now:
+            continue  # истёк
+        if us.get("completed_at") or us.get("completedAt"):
+            continue  # уже выполнен
+        tasks = quest_tasks(cfg)
+        if "PLAY_ON_DESKTOP" not in tasks:
+            continue
+        if not has_orbs_reward(cfg):
+            continue
+        task = tasks["PLAY_ON_DESKTOP"]
+        app_ids = [a.get("id") for a in (task.get("applications") or []) if a.get("id")]
+        if not app_ids:
+            app = cfg.get("application") or {}
+            if app.get("id"):
+                app_ids = [app["id"]]
+        msgs = cfg.get("messages") or {}
+        progress = us.get("progress") or {}
+        prog_val = 0
+        try:
+            prog_val = int((progress.get("PLAY_ON_DESKTOP") or {}).get("value") or 0)
+        except Exception:
+            prog_val = 0
+        result.append({
+            "quest_id": q.get("id"),
+            "name": msgs.get("quest_name") or msgs.get("game_title") or (cfg.get("application") or {}).get("name") or "Quest",
+            "game": msgs.get("game_title") or (cfg.get("application") or {}).get("name") or "",
+            "app_ids": app_ids,
+            "target": int(task.get("target") or 900),
+            "rewards": quest_rewards(cfg),
+            "enrolled": bool(us.get("enrolled_at") or us.get("enrolledAt")),
+            "progress": prog_val,
+            "expires": cfg.get("expires_at") or cfg.get("expiresAt"),
+        })
+    return result
+
+
+# ------------------------------------------------------------ detectable ---
+
+_SKIP = ("_be.exe", "_eac.exe", "launcher", "unins", "crash", "report",
+         "update", "setup", "install", "-eos.exe", "_eos")
+
+
+def sanitize_rel(path: str) -> str:
+    p = str(path).replace("\\", "/").lstrip("/")
+    if p.startswith(">"):
+        p = p[1:]
+    parts = []
+    for seg in p.split("/"):
+        seg = seg.strip()
+        if seg in ("", ".", ".."):
+            continue
+        seg = re.sub(r'[\x00-\x1f<>:"/\\|?*™®©]', "", seg)
+        if seg:
+            parts.append(seg)
+    return "/".join(parts) or "game.exe"
+
+
+def pick_exe(game: dict, app_id: str) -> str | None:
+    win = [e for e in (game.get("executables") or []) if e.get("os") == "win32"]
+    cands: list[str] = []
+    for e in win:
+        name = sanitize_rel(e.get("name") or "")
+        if not name or name in cands:
+            continue
+        cands.append(name)
+    if not cands:
+        return None
+    good = [c for c in cands if not any(s in c.lower() for s in _SKIP)]
+    return (good or cands)[0]
+
+
+def pick_exe_any_os(game: dict) -> str | None:
+    """Если нет win32-exe, берём любой не-launcher exe."""
+    cands: list[str] = []
+    for e in game.get("executables") or []:
+        if e.get("is_launcher"):
+            continue
+        name = sanitize_rel(e.get("name") or "")
+        if name and name not in cands:
+            cands.append(name)
+    if not cands:
+        return None
+    good = [c for c in cands if not any(s in c.lower() for s in _SKIP)]
+    return (good or cands)[0]
+
+
+def load_detectable(api: DiscordAPI) -> dict[str, dict]:
+    st, body = api.get("https://discord.com/api/v9/applications/detectable", auth=False)
+    if st != 200 or not isinstance(body, list):
+        raise SystemExit("Не удалось получить список игр Discord. Попробуй чуть позже.")
+    return {g.get("id"): g for g in body if isinstance(g, dict) and g.get("id")}
+
+
+def resolve_quests(api: DiscordAPI, quests: list[dict]) -> tuple[list[dict], list[str]]:
+    det = load_detectable(api)
+    out: list[dict] = []
+    skipped: list[str] = []
+    for q in quests:
+        found = None
+        for aid in q["app_ids"]:
+            g = det.get(aid)
+            if g:
+                exe = pick_exe(g, aid) or pick_exe_any_os(g)
+                if exe:
+                    found = (g.get("name") or q["game"] or q["name"], exe, aid)
+                    break
+        if found:
+            out.append(dict(q, game_name=found[0], exe=found[1], app_id=found[2]))
+        else:
+            skipped.append(q["name"])
+    return out, skipped
+
+
+# -------------------------------------------------------------- подпись ---
+
+def enroll(api: DiscordAPI, quest_id: str) -> tuple[bool, str]:
+    st, body = api.post(f"/quests/{quest_id}/enroll")
+    if st in (200, 201, 204):
+        return True, "подписан"
+    msg = body.get("message") if isinstance(body, dict) else str(body)
+    return False, f"ошибка {st}: {msg}"
+
+
+# ------------------------------------------------------------- фейк-игры ---
+
+def safe_dirname(name: str) -> str:
+    s = re.sub(r'[^A-Za-z0-9 ._\-]', "_", name).strip().strip(".")
+    return s.replace(" ", "_") or "Game"
+
+
+def run_fake(name: str, exe_rel: str, seconds: int, current: int | None = None, total: int | None = None) -> bool:
+    exe_rel = sanitize_rel(exe_rel)
+    parts = exe_rel.split("/")
+    subfolder = "/".join(parts[:-1])
+    exe_name = parts[-1]
+    base = QUESTS_DIR / safe_dirname(name)
+    final_dir = base / subfolder if subfolder else base
+    final_dir.mkdir(parents=True, exist_ok=True)
+    fake_exe = final_dir / exe_name
+    try:
+        shutil.copy2(SLEEP_BIN if os.name != "nt" else _win_pythonw_exe(), fake_exe)
+        if os.name != "nt":
+            fake_exe.chmod(0o755)
+    except OSError:
+        print(f"✗ Не удалось создать фейковый процесс для {name}.")
+        return False
+    print()
+    counter = f"[{current}/{total}] " if current and total else ""
+    print(f"\033[1m\033[36m▶ {counter}Фармлю: {name}\033[0m")
+    print(f"\033[2mДержу процесс игры {seconds // 60} мин — Discord засчитывает время квеста.\033[0m")
+    print(f"\033[2mОставь Discord открытым. Ctrl+C — остановить раньше.\033[0m")
+    if os.name == "nt":
+        args = [str(fake_exe), "-c", f"import time; time.sleep({seconds})"]
+    else:
+        args = [str(fake_exe), str(seconds)]
+    try:
+        proc = subprocess.Popen(args)
+    except OSError as e:
+        print(f"\033[31m✗ Не удалось запустить процесс: {e}\033[0m")
+        return False
+    start = time.monotonic()
+    safety = seconds + 15
+    bar_w = 24
+    try:
+        while True:
+            now = time.monotonic()
+            elapsed = now - start
+            done = min(elapsed, seconds)
+            pct = done / seconds * 100
+            filled = int(bar_w * done / seconds)
+            bar = "\033[32m" + "█" * filled + "\033[0m\033[2m" + "░" * (bar_w - filled) + "\033[0m"
+            em, es = divmod(int(done), 60)
+            tm, ts = divmod(seconds, 60)
+            remain = max(0, int(seconds - done))
+            lm, ls = divmod(remain, 60)
+            line = (
+                f"\r\033[K  {bar}  {pct:5.1f}%  "
+                f"\033[1m{em:02d}:{es:02d}\033[0m/{tm:02d}:{ts:02d}  "
+                f"\033[2mосталось {lm:02d}:{ls:02d}\033[0m"
+            )
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            if elapsed >= seconds:
+                break
+            if elapsed > safety:
+                break
+            ret = proc.poll()
+            if ret is not None:
+                if ret != 0 and elapsed < seconds - 5:
+                    sys.stdout.write("\r\033[K")
+                    print(f"\033[31m✗ Процесс завершился с ошибкой (код {ret}) за {int(elapsed)} сек.\033[0m")
+                    return False
+                break
+            time.sleep(0.2)
+        while proc.poll() is None:
+            if time.monotonic() - start > seconds + 30:
+                break
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        sys.stdout.write("\r\033[K")
+        print(f"\n\033[33m■ Остановлено: {name}\033[0m")
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+        return False
+    filled = bar_w
+    bar = "\033[32m" + "█" * filled + "\033[0m"
+    print(
+        f"\r\033[K  {bar}  100.0%  "
+        f"\033[1m\033[32m{seconds // 60:02d}:{seconds % 60:02d}\033[0m/{seconds // 60:02d}:{seconds % 60:02d}  "
+        f"\033[2mосталось 00:00\033[0m"
+    )
+    print(f"\033[32m✓ Время «{name}» вышло\033[0m")
+    return True
+
+
+def _win_pythonw_exe() -> str:
+    """На Windows возвращает путь к pythonw.exe (рядом с python.exe) или python.exe."""
+    exe = Path(sys.executable)
+    candidate = exe.parent / "pythonw.exe"
+    if candidate.is_file():
+        return str(candidate)
+    return str(exe)
+
+
+# ------------------------------------------------------------------ main ---
+
+def progress_bar(done: int, target: int, width: int = 16) -> str:
+    if target <= 0:
+        return "░" * width
+    filled = int(round(width * done / target))
+    filled = max(0, min(width, filled))
+    return "█" * filled + "░" * (width - filled)
+
+
+def fmt_left(seconds: int) -> str:
+    if seconds <= 0:
+        return "готово"
+    mins = (seconds + 59) // 60
+    return f"~{mins} мин"
+
+
+def fmt_date(iso: str | None) -> str:
+    dt = _parse_dt(iso)
+    if dt is None:
+        return "—"
+    local = dt.astimezone()
+    return f"{local.day} {MONTHS_RU[local.month - 1]}, {local:%H:%M}"
+
+
+MONTHS_RU = [
+    "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+]
+
+
+def main(argv: list[str]) -> int:
+    api = DiscordAPI(discord_token())
+    st, me = api.get("/users/@me")
+    who = me.get("username") if isinstance(me, dict) else "?"
+
+    print()
+    print(f"\033[1m\033[96m🎮  DISCORD ORBS — АВТО-ФАРМ КВЕСТОВ\033[0m")
+    print(f"\033[1m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
+    print(f"\033[2mАккаунт: {who}\033[0m")
+
+    quests = load_quests(api)
+    if not quests:
+        print("\nСейчас нет активных квестов с Orbs. Загляни позже — Discord добавляет новые.\n")
+        return 0
+
+    resolved, skipped = resolve_quests(api, quests)
+    if not resolved:
+        print("\nНе нашёл квесты, для которых можно подделать процесс игры.\n")
+        return 1
+
+    print(f"\n\033[1mНайдено квестов: {len(resolved)}\033[0m  \033[2m— каждый по ~15 минут, награда в Orbs\033[0m\n")
+
+    for i, q in enumerate(resolved, 1):
+        total_min = (q["target"] + 59) // 60
+        done_min = q["progress"] // 60
+        remaining = q["target"] - q["progress"]
+        bar = progress_bar(q["progress"], q["target"])
+        bar_colored = f"\033[32m{bar}\033[0m" if q["progress"] else f"\033[36m{bar}\033[0m"
+        if q["enrolled"]:
+            status = f"\033[32m✓ уже участвуешь\033[0m"
+        else:
+            status = f"\033[33m○ ещё не участвуешь — подпишу сам\033[0m"
+        left = f" · осталось {fmt_left(remaining)}" if q["progress"] else " · ~15 мин"
+        rewards = ", ".join(q["rewards"]) or "Orbs"
+
+        print(f"  \033[1m\033[32m{i:2d}.\033[0m  \033[1m\033[36m{q['name']}\033[0m")
+        print(f"      {q['game_name']}   {bar_colored}  {done_min}/{total_min} мин{left}")
+        print(f"      \033[2mНаграда:\033[0m {rewards}   \033[2m· до {fmt_date(q['expires'])}   · \033[0m{status}")
+        print()
+
+    if skipped:
+        print(f"\033[2mПропущено: {', '.join(skipped)} — для них Discord не отдаёт данные игры,\033[0m")
+        print(f"\033[2mпроцесс подделать нельзя, придётся играть по-настоящему или пропустить.\033[0m")
+        print()
+
+    if "--list" in argv:
+        return 0
+
+    if "--all" in argv:
+        chosen = resolved
+    else:
+        while True:
+            raw = input(f"\033[1mНомер квеста\033[0m (Enter — все по очереди, q — выход): ").strip().lower()
+            if raw == "q":
+                return 0
+            if raw == "":
+                chosen = resolved
+                break
+            try:
+                chosen = [resolved[int(raw) - 1]]
+                break
+            except (ValueError, IndexError):
+                print(f"\033[33mТакого номера нет — попробуй ещё раз.\033[0m")
+
+    for qi, q in enumerate(chosen, 1):
+        print(f"\033[1m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
+        if not q["enrolled"]:
+            ok, msg = enroll(api, q["quest_id"])
+            print(f"\033[32m{'✓' if ok else '✗'} {msg}\033[0m")
+            if not ok:
+                print("    Открой Discord → Задания → Accept на этом квесте и запусти скрипт снова.")
+                continue
+            q["enrolled"] = True
+        remaining = q["target"] - q["progress"]
+        seconds = max(60, remaining + 120)  # запас 2 минуты
+        if not run_fake(q["game_name"], q["exe"], seconds, current=qi, total=len(chosen)):
+            print("\nФарм остановлен.")
+            return 0
+        print(f"\033[32m✓ «{q['name']}» — время накоплено полностью.\033[0m")
+        print("    Открой Discord → Задания и забери награду.")
+
+    print()
+    print(f"\033[1m\033[92m🎉 Всё готово!\033[0m")
+    print(f"\033[2mФейковые процессы лежат в {QUESTS_DIR} — можно удалить, если мешают.\033[0m\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
