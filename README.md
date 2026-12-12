@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/TemhaN/discord-quest-farmer/main/assets/banner.png" alt="Discord Quest Farmer" width="800"/>
-</p>
-
 <h1 align="center">Discord Quest Farmer</h1>
 
 <p align="center">
@@ -33,9 +29,9 @@
 | **Автосопоставление exe** | Берёт `application.id` квеста → находит `win32` executable в публичном `applications/detectable`. |
 | **Автозапись (Enroll)** | Если по квесту не подписан — сам делает `POST /quests/{id}/enroll`. |
 | **Фейковый процесс** | **Linux:** копия `/usr/bin/sleep` под именем exe.<br>**Windows:** копия `pythonw.exe` + тихий таймер рядом. |
-| **Красивый вывод** | Прогресс-бары, дедлайны в твоём часовом поясе, цветные статусы участия. |
+| **Красивый вывод** | Живой прогресс-бар фарма в реальном времени, дедлайны в твоём часовом поясе, цветные статусы участия. |
 | **Интерактивный выбор** | Номер квеста → фармить один; Enter → все по очереди; `q` → выход. |
-| **Кроссплатформа** | Один и тот же `quest.py` работает на Linux и Windows. |
+| **Кроссплатформа** | Один и тот же `start.py` работает на Linux и Windows. |
 
 ---
 
@@ -47,9 +43,9 @@ git clone https://github.com/TemhaN/discord-quest-farmer.git
 cd discord-quest-farmer
 
 # 2. Запусти
-python3 start.py          # Linux / macOS / Windows (кроссплатформенный запуск)
-py start.py               # Windows (Python в PATH)
-python start.py           # Windows (через py лаунчер)
+python3 start.py     # Linux / macOS
+py start.py          # Windows (py-лаунчер)
+python start.py      # Windows (Python в PATH)
 ```
 
 > **Важно:** Discord должен быть запущен и ты должен быть залогинен. Токен извлекается из локального хранилища клиента (`leveldb`), никуда не отправляется, кроме `discord.com`.
@@ -92,8 +88,9 @@ python start.py           # Windows (через py лаунчер)
 3. **Игры** — для каждого квеста берём `application.id` задачи, качаем публичный список `GET /applications/detectable` (13 MB JSON), ищем `executables[].os == "win32"`, отсеиваем лаунчеры/EAC/BE. Берём первый подходящий exe.
 4. **Enroll** — если `userStatus.enrolled_at` пуст — `POST /quests/{id}/enroll`.
 5. **Фейк-процесс**:
-   - Linux: `cp /usr/bin/sleep ~/Games/Fake_Quests/<Игра>/<exe> && chmod +x && ./<exe> 900`
-   - Windows: копия `pythonw.exe` в ту же папку + рядом `timer.pyw`, который спит N секунд и выходит. Процесс в диспетчере называется как exe игры.
+   - Linux: копия `/usr/bin/sleep` переименовывается в exe игры и запускается с аргументом — числом секунд.
+   - Windows: копия `pythonw.exe` переименовывается в exe игры и запускается как `pythonw -c "import time; time.sleep(N)"` — тихий фоновый таймер без окон.
+   - В диспетчере задач процесс выглядит как запущенная игра.
 6. Discord на обеих ОС видит процесс по имени и засчитывает минуты квеста.
 
 ---
@@ -125,14 +122,13 @@ python start.py           # Windows (через py лаунчер)
 
 ```
 discord-quest-farmer/
-├── quest.py              # единственный исполняемый файл
-├── README.md             # этот файл
-├── LICENSE               # MIT
-└── assets/
-    └── banner.png        # баннер для README (опционально)
+├── start.py       # единственный исполняемый файл
+├── README.md      # этот файл
+├── LICENSE        # MIT
+└── .gitignore
 ```
 
-Фейковые процессы создаются в `~/Games/Fake_Quests/<Игра>/` — можно удалить после фарма.
+Фейковые процессы создаются в `~/Games/Fake_Quests/<Игра>/` (на Windows — `%USERPROFILE%\Games\Fake_Quests`) — можно удалить после фарма.
 
 ---
 
