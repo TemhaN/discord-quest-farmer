@@ -83,7 +83,7 @@ python start.py      # Windows (Python в PATH)
 
 ## 🛠 Как это работает (под капотом)
 
-1. **Токен** — читается из `~/.config/discord/Local Storage/leveldb` (Linux) или `%APPDATA%\discord\Local Storage\leveldb` (Windows). Никаких логинов/паролей.
+1. **Токен** — читается из `Local Storage/leveldb` сессии клиента. Скрипт сам ищет её по стандартным путям всех ОС: Windows — `%APPDATA%`/`%LOCALAPPDATA%` и все профили `C:\Users\*\AppData\...`; Linux — `$XDG_CONFIG_HOME`/`~/.config`, Flatpak (`~/.var/app/*/config/`) и Snap (`~/snap/*/current/.config/`); macOS — `~/Library/Application Support/`. Проверяются официальный Discord, Canary/PTB, Vesktop и Equicord. Либо путь можно указать вручную: `--discord-path <папка>` / `DISCORD_PATH=<папка>` / `DISCORD_TOKEN=...`. Никаких логинов/паролей.
 2. **Квесты** — `GET /quests/@me` → фильтруем `PLAY_ON_DESKTOP`, не истёкшие, не выполненные, с Orbs-наградой.
 3. **Игры** — для каждого квеста берём `application.id` задачи, качаем публичный список `GET /applications/detectable` (13 MB JSON), ищем `executables[].os == "win32"`, отсеиваем лаунчеры/EAC/BE. Берём первый подходящий exe.
 4. **Enroll** — если `userStatus.enrolled_at` пуст — `POST /quests/{id}/enroll`.
@@ -102,6 +102,7 @@ python start.py      # Windows (Python в PATH)
 | `python3 start.py` | Интерактивный режим: список → выбор квеста (кроссплатформенно). |
 | `python3 start.py --list` | Только показать список квестов, ничего не запускать. |
 | `python3 start.py --all` | Пройти все найденные квесты подряд без вопросов. |
+| `python start.py --discord-path "C:\Users\<username>\AppData\Local\Discord"` | Указать папку Discord вручную (или через `DISCORD_PATH`). Без этого Discord ищется сам во всех стандартных местах (см. «Как это работает»). |
 
 На Windows замени `python3` на `py` или `python`.
 

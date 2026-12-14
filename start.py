@@ -20,6 +20,11 @@ Usage
     python3 start.py                # interactive: pick a quest or run all
     python3 start.py --list         # only show the list
     python3 start.py --all          # run every quest one after another
+    python3 start.py --discord-path "C:\\Users\\<username>\\AppData\\Local\\Discord"
+
+    # Discord также ищется сам в стандартных местах (Windows: все профили
+    # C:\\Users\\*\\AppData\\{Local,Roaming}\\Discord, Linux: ~/.config/...),
+    # либо по переменной окружения DISCORD_PATH=<путь к папке Discord>.
 
     # Windows example (same script, same file):
     py start.py
@@ -58,53 +63,136 @@ SLEEP_BIN = shutil.which("sleep") or "/usr/bin/sleep"  # Linux: путь к slee
 TOKEN_RE = re.compile(rb"([MNO][A-Za-z0-9_\-]{23,}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,})")
 
 
-def find_token() -> str | None:
-    """Ищет токен Discord в локальном хранилище клиента (Linux / Vesktop / Equicord)."""
-    candidates = [
-        Path.home() / ".config/discord/Local Storage/leveldb",
-        Path.home() / ".config/vesktop/Local Storage/leveldb",
-        Path.home() / ".config/Equicord/Local Storage/leveldb",
-    ]
-    if os.name == "nt":  # Windows fallback
-        appdata = os.environ.get("APPDATA")
-        localappdata = os.environ.get("LOCALAPPDATA")
-        if appdata:
-            candidates.insert(0, Path(appdata) / "discord/Local Storage/leveldb")
-        if localappdata:
-            candidates.insert(0, Path(localappdata) / "discord/Local Storage/leveldb")
+# Имена папок клиентов: официальный Discord (+Canary/PTB), Vesktop, Equicord.
+_FLAVOURS = ("discord", "Discord", "DiscordCanary", "discord-canary",
+             "DiscordPTB", "discordptb", "vesktop", "Vesktop",
+             "equicord", "Equicord")
+# На Windows регистр не важен — берём по одному варианту каждого клиента.
+_FLAVOURS_WIN = ("discord", "DiscordCanary", "DiscordPTB", "Vesktop", "Equicord")
+
+
+def _leveldb_under(root: Path) -> list[Path]:
+    """Кандидаты leveldb внутри папки клиента: сама папка, ...\\Local Storage\\leveldb
+    и сосед из Roaming для установочной папки ...\\AppData\\Local\\Discord."""
+    out = [root, root / "Local Storage/leveldb"]
+    flavours = _FLAVOURS_WIN if os.name == "nt" else _FLAVOURS
+    out += [root / f / "Local Storage/leveldb" for f in flavours]
+    # ...\AppData\Local\<клиент> -> ...\Roaming\<клиент> (там живёт Local Storage)
+    if root.parent.name.lower() == "local":
+        appdata = root.parent.parent
+        if appdata.name.lower() == "appdata":
+            names = {root.name, "discord", "Discord"}
+            out += [appdata / "Roaming" / n / "Local Storage/leveldb" for n in names]
+    return out
+
+
+def discord_candidates(custom: str | Path | None = None) -> list[Path]:
+    """Все места, где может лежать Local Storage/leveldb сессии Discord.
+
+    Порядок: --discord-path / DISCORD_PATH, затем стандартные пути ОС:
+    Windows — %LOCALAPPDATA%/%APPDATA% и все профили C:\\Users\\* (Discord
+    найдётся, даже если скрипт запущен не от того пользователя, напр.
+    из-под админа); Linux — $XDG_CONFIG_HOME или ~/.config, Flatpak и Snap;
+    macOS — ~/Library/Application Support. Везде проверяются официальный
+    клиент, Canary/PTB, Vesktop и Equicord.
+    """
+    roots: list[Path] = []
+    custom = custom or os.environ.get("DISCORD_PATH") or os.environ.get("DISCORD_DIR")
+    if custom:
+        roots.append(Path(custom).expanduser())
+    home = Path.home()
+    if os.name == "nt":
+        bases: list[Path] = []
+        for var in ("APPDATA", "LOCALAPPDATA"):  # Roaming важнее: там leveldb
+            if os.environ.get(var):
+                bases.append(Path(os.environ[var]))
+        users = Path(os.environ.get("SystemDrive", "C:") + r"\Users")
+        if users.is_dir():
+            for profile in sorted(users.iterdir()):
+                bases += [profile / r"AppData\Roaming", profile / r"AppData\Local"]
+        for base in bases:
+            roots += [base / f for f in _FLAVOURS_WIN]
+    elif sys.platform == "darwin":
+        support = home / "Library/Application Support"
+        roots += [support / f for f in _FLAVOURS_WIN]
+    else:  # Linux и прочие *nix
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+        roots += [config_home / f for f in _FLAVOURS]
+        # Flatpak: ~/.var/app/<id>/config/<клиент> (Discord, Vesktop, Equicord...)
+        flatpak = home / ".var/app"
+        if flatpak.is_dir():
+            for app in sorted(flatpak.iterdir()):
+                roots += [app / "config" / f for f in _FLAVOURS
+                          if (app / "config" / f).is_dir()]
+        # Snap: ~/snap/<id>/current/.config/<клиент>
+        snap = home / "snap"
+        if snap.is_dir():
+            for app in sorted(snap.iterdir()):
+                roots += [app / "current/.config" / f for f in _FLAVOURS
+                          if (app / "current/.config" / f).is_dir()]
+    seen: set[str] = set()
+    result: list[Path] = []
+    for root in roots if roots else []:
+        for cand in _leveldb_under(root) if root.name.lower() != "leveldb" else [root]:
+            key = str(cand).lower() if os.name == "nt" else str(cand)
+            if key not in seen:
+                seen.add(key)
+                result.append(cand)
+    return result
+
+
+def find_token(custom_path: str | Path | None = None) -> str | None:
+    """Ищет токен Discord в локальном хранилище клиента (Linux / Windows)."""
+    candidates = discord_candidates(custom_path)
     found: list[str] = []
     for db in candidates:
         if not db.is_dir():
             continue
         for f in sorted(db.iterdir()):
-            if f.suffix not in (".log", ".ldb"):
+            if f.suffix not in (".log", ".ldb", ".sst"):
                 continue
             try:
                 data = f.read_bytes()
             except OSError:
                 continue
             for m in TOKEN_RE.finditer(data):
-                found.append(m.group(1).decode("ascii", "ignore"))
+                found.append((m.group(1).decode("ascii", "ignore"), db))
     # 70-значный токен — официальный клиент; 216-значный — мусор кэша
-    for t in found:
+    for t, db in found:
         if len(t) == 70:
+            print(f"\033[2mDiscord найден: {db}\033[0m")
             return t
     if found:
-        return max(found, key=len)
+        t, db = max(found, key=lambda x: len(x[0]))
+        print(f"\033[2mDiscord найден: {db}\033[0m")
+        return t
     return None
 
 
-def discord_token() -> str:
+def parse_discord_path(argv: list[str]) -> str | None:
+    """Достаёт --discord-path <путь> / --discord-path=<путь> из аргументов."""
+    for i, a in enumerate(argv):
+        if a == "--discord-path" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--discord-path="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def discord_token(custom_path: str | Path | None = None) -> str:
     tok = os.environ.get("DISCORD_TOKEN", "").strip()
     if tok:
         return tok
-    tok = find_token()
+    tok = find_token(custom_path)
     if tok:
         return tok
+    searched = "\n".join(f"  {p}" for p in discord_candidates(custom_path))
     raise SystemExit(
         "Не удалось найти токен Discord. Убедись, что официальный клиент Discord запущен "
         "(или Vesktop/Equicord). Токен извлекается из локального хранилища, никуда не отправляется.\n"
-        "Также можно задать переменную окружения DISCORD_TOKEN=... вручную."
+        "Также можно задать DISCORD_TOKEN=... вручную или указать папку Discord:\n"
+        "  python start.py --discord-path \"C:\\Users\\<username>\\AppData\\Local\\Discord\"\n"
+        f"Проверенные пути:\n{searched}"
     )
 
 # ------------------------------------------------------------------- API ---
@@ -465,7 +553,7 @@ MONTHS_RU = [
 
 
 def main(argv: list[str]) -> int:
-    api = DiscordAPI(discord_token())
+    api = DiscordAPI(discord_token(parse_discord_path(argv)))
     st, me = api.get("/users/@me")
     who = me.get("username") if isinstance(me, dict) else "?"
 
