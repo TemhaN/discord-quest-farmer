@@ -20,6 +20,7 @@ Usage
     python3 start.py                # interactive: pick a quest or run all
     python3 start.py --list         # only show the list
     python3 start.py --all          # run every quest one after another
+    python3 start.py --pick         # без токена: выбрать игру из публичного списка Discord
     python3 start.py --discord-path "C:\\Users\\<username>\\AppData\\Local\\Discord"
     python3 start.py --check-session  # диагностика: окружение и найденные leveldb (без токена)
 
@@ -662,9 +663,91 @@ MONTHS_RU = [
 ]
 
 
+def choose_game(games: dict, input_fn=None) -> tuple[str, str] | None:
+    """Поиск по публичному detectable и выбор игры пользователем.
+    Возвращает (имя игры, exe) или None при выходе."""
+    if input_fn is None:
+        input_fn = input
+    while True:
+        try:
+            q = input_fn("Поиск игры (часть названия, q — выход): ").strip()
+        except EOFError:
+            return None
+        if q.lower() == "q":
+            return None
+        if not q:
+            print("Введи часть названия игры (например: Roblox).")
+            continue
+        ql = q.lower()
+        matches = [g for g in games.values()
+                   if ql in (g.get("name") or "").lower()
+                   or any(ql in (a or "").lower() for a in (g.get("aliases") or []))]
+        matches.sort(key=lambda g: (g.get("name") or "").lower())
+        if not matches:
+            print("Ничего не найдено — попробуй другое название.")
+            continue
+        shown = matches[:30]
+        print(f"\nНайдено: {len(matches)} (показываю {len(shown)})\n")
+        for i, g in enumerate(shown, 1):
+            print(f"  \033[1m\033[32m{i:2d}.\033[0m  {g.get('name') or '?'}")
+        print()
+        try:
+            sel = input_fn("Номер игры (q — выход): ").strip()
+        except EOFError:
+            return None
+        if sel.lower() == "q":
+            return None
+        try:
+            game = shown[int(sel) - 1]
+        except (ValueError, IndexError):
+            print("Такого номера нет — попробуй ещё раз.")
+            continue
+        exe = pick_exe(game, game.get("id") or "") or pick_exe_any_os(game)
+        if not exe:
+            try:
+                exe_in = input_fn("Exe не найден в базе. Введи имя exe вручную "
+                                  "(пусто — отмена): ").strip()
+            except EOFError:
+                return None
+            if not exe_in:
+                return None
+            exe = sanitize_rel(exe_in)
+        return (game.get("name") or "Game", exe)
+
+
+def run_pick_mode() -> int:
+    """Режим без токена (Windows и всюду по --pick): Discord отдаёт публичный
+    список detectable-игр, пользователь сам выбирает игру и принимает квест
+    в Discord; скрипт только держит фейковый процесс выбранной игры."""
+    print()
+    print(f"\033[1m\033[96m🎮  DISCORD ORBS — ВЫБОР ИГРЫ (без токена)\033[0m")
+    print(f"\033[1m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
+    print(f"\033[2mПрими нужный квест в Discord сам и оставь Discord открытым.\033[0m")
+    games = load_detectable(DiscordAPI(""))  # detectable публичный, токен не нужен
+    chosen = choose_game(games)
+    if not chosen:
+        return 0
+    name, exe = chosen
+    try:
+        raw_min = input("Минут держать процесс [15]: ").strip()
+    except EOFError:
+        raw_min = ""
+    try:
+        minutes = int(float(raw_min)) if raw_min else 15
+    except ValueError:
+        minutes = 15
+    minutes = max(1, min(minutes, 10080))
+    print(f"\033[2mИгра: {name} · exe: {exe} · {minutes} мин\033[0m")
+    return 0 if run_fake(name, exe, minutes * 60, current=1, total=1) else 1
+
+
 def main(argv: list[str]) -> int:
     if "--check-session" in argv or "--where" in argv:
         return diagnose_session(parse_discord_path(argv))
+    # Токен-авторежим — только Linux. На остальных ОС (и по --pick везде):
+    # без токена, пользователь выбирает игру из публичного списка Discord.
+    if "--pick" in argv or not sys.platform.startswith("linux"):
+        return run_pick_mode()
     api = DiscordAPI(discord_token(parse_discord_path(argv)))
     st, me = api.get("/users/@me")
     who = (me.get("username") if isinstance(me, dict) else None) or "?"
