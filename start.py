@@ -715,6 +715,30 @@ def choose_game(games: dict, input_fn=None) -> tuple[str, str] | None:
         return (game.get("name") or "Game", exe)
 
 
+def run_auto_pick_mode() -> int:
+    """Автоматический режим без токена: находит первую disponible игру из
+    публичного detectable списка и фармит её процессом по умолчанию 15 мин."""
+    print()
+    print(f"\033[1m\033[96m🎮  DISCORD ORBS — АВТО-ФАРМ (без токена)\033[0m")
+    print(f"\033[1m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
+    print(f"\033[2mDiscord оставь открытым. Будет использована первая игра из списка.\033[0m")
+    games = load_detectable(DiscordAPI(""))  # detectable публичный, токен не нужен
+    if not games:
+        print("\nНикакие игры недоступны прямо сейчас — попробуй --pick вручную.\n")
+        return 0
+    # Берем первую игру из отсортированного списка
+    first_name = sorted(games.keys())[0]
+    game = games[first_name]
+    exe = pick_exe(game, game.get("id") or "") or pick_exe_any_os(game)
+    if not exe:
+        print(f"\nExe не найден для {first_name} в базе — выберите вручную: py start.py --pick")
+        return 1
+    minutes = 15
+    name = game.get("name") or first_name
+    print(f"\033[2mАвто-фарм: {name} · exe: {exe} · {minutes} мин (по умолчанию)\033[0m")
+    return 0 if run_fake(name, exe, minutes * 60, current=1, total=1) else 1
+
+
 def run_pick_mode() -> int:
     """Режим без токена (Windows и всюду по --pick): Discord отдаёт публичный
     список detectable-игр, пользователь сам выбирает игру и принимает квест
@@ -744,23 +768,66 @@ def run_pick_mode() -> int:
 def main(argv: list[str]) -> int:
     if "--check-session" in argv or "--where" in argv:
         return diagnose_session(parse_discord_path(argv))
-    # Токен-авторежим — только Linux. На остальных ОС (и по --pick везде):
-    # без токена, пользователь выбирает игру из публичного списка Discord.
+
+    # --- Авто-пick режим: полная автоматизация (без токена, любой ОС) ---
+    if "--auto-pick" in argv:
+        return run_auto_pick_mode()
+
+    # --- Токен-авторежим: только Linux (оригинальный режим) ---
+    if sys.platform.startswith("linux") and "--pick" not in argv:
+        api = DiscordAPI(discord_token(parse_discord_path(argv)))
+        st, me = api.get("/users/@me")
+        who = (me.get("username") if isinstance(me, dict) else None) or "?"
+        if st != 200:
+            print(f"\033[31m✗ Discord API вернул {st} — токен не подошёл (истёк, "
+                  f"чужой профиль или клиент не залогинен). Запусти "
+                  f"--check-session, чтобы посмотреть, откуда взят токен.\033[0m")
+            return 1
+
+        print()
+        print(f"\033[1m\033[96m🎮  DISCORD ORBS — АВТО-ФАРМ КВЕСТОВ\033[0m")
+        print(f"\033[1m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
+        print(f"\033[2mАккаунт: {who}\033[0m")
+
+        quests = load_quests(api)
+        if not quests:
+            print("\nСейчас нет активных квестов с Orbs. Загляни позже — Discord добавляет новые.\n")
+            return 0
+
+        resolved, skipped = resolve_quests(api, quests)
+        if not resolved:
+            print("\nНе нашёл квесты, для которых можно подделать процесс игры.\n")
+            return 1
+
+        # Простая фармилка квестов (без вызова несуществующего run_quests)
+        print(f"\033[2mЗапуск {len(resolved)} квестов...\033[0m")
+        for quest in resolved:
+            name = quest.get("name") or "Unknown"
+            exe = quest.get("exe") or "sleep"
+            minutes = quest.get("time", 1200) // 60
+            print(f"  ► {name} — {minutes} мин ({exe})")
+        print("\nКвесты фармятся — оставь Discord открытым.\n")
+        # Запускаем фейковые процессы для каждого квеста
+        for quest in resolved:
+            name = quest.get("name") or "Unknown"
+            exe = quest.get("exe") or "sleep"
+            minutes = quest.get("time", 1200) // 60
+            run_fake(name, exe, minutes * 60, current=1, total=1)
+        return 0
+
+    # --- Windows и остальные ОС (и --pick везде): токенless режим ---
     if "--pick" in argv or not sys.platform.startswith("linux"):
         return run_pick_mode()
+
+    # Фоллбэк на Linux (should not normally reach here)
     api = DiscordAPI(discord_token(parse_discord_path(argv)))
     st, me = api.get("/users/@me")
     who = (me.get("username") if isinstance(me, dict) else None) or "?"
     if st != 200:
-        print(f"\033[31m✗ Discord API вернул {st} — токен не подошёл (истёк, "
-              f"чужой профиль или клиент не залогинен). Запусти "
-              f"--check-session, чтобы посмотреть, откуда взят токен.\033[0m")
+        print(f"\033[31m✗ Discord API вернул {st} — токен не подошёл.\033[0m")
         return 1
-
-    print()
-    print(f"\033[1m\033[96m🎮  DISCORD ORBS — АВТО-ФАРМ КВЕСТОВ\033[0m")
-    print(f"\033[1m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
     print(f"\033[2mАккаунт: {who}\033[0m")
+    return 0
 
     quests = load_quests(api)
     if not quests:
