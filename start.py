@@ -21,6 +21,7 @@ Usage
     python3 start.py --list         # only show the list
     python3 start.py --all          # run every quest one after another
     python3 start.py --discord-path "C:\\Users\\<username>\\AppData\\Local\\Discord"
+    python3 start.py --check-session  # диагностика: окружение и найденные leveldb (без токена)
 
     # Discord также ищется сам в стандартных местах (Windows: все профили
     # C:\\Users\\*\\AppData\\{Local,Roaming}\\Discord, Linux: ~/.config/...),
@@ -40,6 +41,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -143,20 +145,24 @@ def discord_candidates(custom: str | Path | None = None) -> list[Path]:
     if os.name == "nt":
         roaming: list[Path] = []
         local: list[Path] = []
-        if os.environ.get("APPDATA"):
-            roaming.append(Path(os.environ["APPDATA"]))
-        if os.environ.get("LOCALAPPDATA"):
-            local.append(Path(os.environ["LOCALAPPDATA"]))
+        # APPDATA/LOCALAPPDATA могут отсутствовать (урезанное окружение) —
+        # тогда берём стандартные места относительно домашнего каталога.
+        roaming.append(Path(os.environ.get("APPDATA") or home / r"AppData\Roaming"))
+        local.append(Path(os.environ.get("LOCALAPPDATA") or home / r"AppData\Local"))
         users = Path(os.environ.get("SystemDrive", "C:") + r"\Users")
-        if users.is_dir():
-            for profile in sorted(users.iterdir()):
-                roaming.append(profile / r"AppData\Roaming")
-                local.append(profile / r"AppData\Local")
+        try:
+            profiles = sorted(users.iterdir()) if users.is_dir() else []
+        except OSError:
+            profiles = []
+        for profile in profiles:
+            roaming.append(profile / r"AppData\Roaming")
+            local.append(profile / r"AppData\Local")
         # MSIX/Store-версии: %LOCALAPPDATA%\Packages\<pkg>\LocalCache\Roaming\<клиент>
+        # NB: в glob-паттерне разделитель — только "/", обратный слэш не сработает.
         for base in list(local):
             try:
-                roaming += sorted(base.glob(r"Packages\*\LocalCache\Roaming"))
-            except OSError:
+                roaming += sorted(base.glob("Packages/*/LocalCache/Roaming"))
+            except (OSError, ValueError):
                 pass
         browsers = [base / b for base in local for b in _BROWSERS_WIN]
         for base in roaming + local + browsers:
@@ -200,6 +206,51 @@ def discord_candidates(custom: str | Path | None = None) -> list[Path]:
     return result
 
 
+def _read_bytes(p: Path) -> bytes:
+    """Читает файл leveldb; если он заперт запущенным клиентом (Windows),
+    пробует через временную копию."""
+    try:
+        return p.read_bytes()
+    except OSError:
+        with tempfile.TemporaryDirectory() as td:
+            copy = Path(td) / p.name
+            shutil.copyfile(p, copy)
+            return copy.read_bytes()
+
+
+def diagnose_session(custom_path: str | Path | None = None) -> int:
+    """--check-session: печать окружения и существующих leveldb-папок
+    (без самого токена), чтобы было видно, где поиск споткнулся."""
+    print("Окружение:")
+    for var in ("APPDATA", "LOCALAPPDATA", "SystemDrive", "DISCORD_PATH",
+                "XDG_CONFIG_HOME", "USERPROFILE"):
+        print(f"  {var} = {os.environ.get(var)!r}")
+    print(f"  Path.home() = {Path.home()}  os.name = {os.name}")
+    candidates = discord_candidates(custom_path)
+    existing = [c for c in candidates if c.is_dir()]
+    print(f"\nКандидатов всего: {len(candidates)}, существующих папок: {len(existing)}")
+    found_any = False
+    for db in existing:
+        files = [f for f in sorted(db.iterdir())
+                 if f.suffix in (".log", ".ldb", ".sst")]
+        matched = unreadable = 0
+        for f in files:
+            try:
+                if TOKEN_RE.search(_read_bytes(f)):
+                    matched += 1
+            except OSError as e:
+                unreadable += 1
+                print(f"    ! не читается {f.name}: {e}")
+        found_any = found_any or matched > 0
+        print(f"  {db}  файлов: {len(files)}, с токеном: {matched}"
+              + (f", не читается: {unreadable}" if unreadable else ""))
+    print("\nТокен найден." if found_any else
+          "\nТокен не найден ни в одной существующей папке. "
+          "Если папок 0 — Discord-клиент не установлен/не залогинен в этих местах, "
+          "укажи путь вручную: --discord-path <папка> (см. --help в README).")
+    return 0 if found_any else 1
+
+
 def find_token(custom_path: str | Path | None = None) -> str | None:
     """Ищет токен Discord в локальном хранилище клиента (Linux / Windows)."""
     candidates = discord_candidates(custom_path)
@@ -211,7 +262,7 @@ def find_token(custom_path: str | Path | None = None) -> str | None:
             if f.suffix not in (".log", ".ldb", ".sst"):
                 continue
             try:
-                data = f.read_bytes()
+                data = _read_bytes(f)
             except OSError:
                 continue
             for m in TOKEN_RE.finditer(data):
@@ -612,9 +663,16 @@ MONTHS_RU = [
 
 
 def main(argv: list[str]) -> int:
+    if "--check-session" in argv or "--where" in argv:
+        return diagnose_session(parse_discord_path(argv))
     api = DiscordAPI(discord_token(parse_discord_path(argv)))
     st, me = api.get("/users/@me")
-    who = me.get("username") if isinstance(me, dict) else "?"
+    who = (me.get("username") if isinstance(me, dict) else None) or "?"
+    if st != 200:
+        print(f"\033[31m✗ Discord API вернул {st} — токен не подошёл (истёк, "
+              f"чужой профиль или клиент не залогинен). Запусти "
+              f"--check-session, чтобы посмотреть, откуда взят токен.\033[0m")
+        return 1
 
     print()
     print(f"\033[1m\033[96m🎮  DISCORD ORBS — АВТО-ФАРМ КВЕСТОВ\033[0m")
